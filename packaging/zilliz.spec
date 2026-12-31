@@ -32,16 +32,23 @@ hiddenimports = (
     ]
 )
 
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 for optional_pkg in ("zilliz_sdk", "grpc"):
-    if importlib.util.find_spec(optional_pkg) is not None:
+    if _has_module(optional_pkg):
         datas += collect_data_files(optional_pkg)
         hiddenimports += collect_submodules(optional_pkg)
 
-if importlib.util.find_spec("google.protobuf") is not None:
+if _has_module("google.protobuf"):
     hiddenimports += collect_submodules("google.protobuf")
 
 for legacy_pkg in ("httpx", "httpcore", "anyio", "h11", "sniffio"):
-    if importlib.util.find_spec(legacy_pkg) is not None:
+    if _has_module(legacy_pkg):
         hiddenimports.append(legacy_pkg)
 
 excludes = [
