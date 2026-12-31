@@ -1,0 +1,374 @@
+name: Release Standalone Binaries
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - "packaging/**"
+      - "scripts/**"
+      - "install.sh"
+      - "install.ps1"
+      - ".github/workflows/release-standalone.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact zilliz-cli version already published on PyPI (e.g. 2.1.0)"
+        type: string
+        required: true
+      smoke_only:
+        description: "Build and smoke-test all 5 platform archives without publishing a GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.smoke_only == true }}
+
+jobs:
+  pr-smoke:
+    name: PR Smoke (Unit Tests & Linux x86_64 PyPI Build)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run release script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Resolve latest PyPI zilliz-cli version
+        id: pypi
+        run: |
+          VERSION=$(python3 -c 'import json, urllib.request; print(json.load(urllib.request.urlopen("https://pypi.org/pypi/zilliz-cli/json", timeout=15))["info"]["version"])')
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Latest PyPI zilliz-cli version: ${VERSION}"
+
+      - name: Verify changelog extractor against PyPI sdist
+        env:
+          VERSION: ${{ steps.pypi.outputs.version }}
+        run: python3 scripts/extract_pypi_changelog.py --version "${VERSION}"
+
+      - name: Build Linux x86_64 archive from PyPI in Bookworm container
+        env:
+          VERSION: ${{ steps.pypi.outputs.version }}
+        run: |
+          mkdir -p dist-artifacts
+          HOST_UID=$(id -u)
+          HOST_GID=$(id -g)
+          docker run --rm --platform linux/amd64 \
+            -v "${PWD}:/workspace" \
+            -w /workspace \
+            python:3.12-bookworm \
+            bash -euxo pipefail -c "
+              pip install --no-cache-dir 'zilliz-cli==${VERSION}' 'pyinstaller>=6.10.0' &&
+              python scripts/build_standalone.py --version '${VERSION}' --target x86_64-unknown-linux-gnu --out-dir /workspace/dist-artifacts &&
+              chown -R ${HOST_UID}:${HOST_GID} /workspace/dist-artifacts /workspace/build
+            "
+
+      - name: Verify install.sh, sha256sums.txt, symlink execution, and self-uninstall
+        env:
+          VERSION: ${{ steps.pypi.outputs.version }}
+        run: |
+          (cd dist-artifacts && sha256sum "zilliz-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" > sha256sums.txt)
+          FAKE_HOME=$(mktemp -d)
+          HOME="$FAKE_HOME" \
+          PATH="/usr/bin:/bin" \
+          ZILLIZ_VERSION="v${VERSION}" \
+          ZILLIZ_NO_MODIFY_PATH=1 \
+          ZILLIZ_RELEASE_BASE_URL="file://${PWD}/dist-artifacts" \
+          bash install.sh
+
+          test -L "$FAKE_HOME/.local/bin/zilliz"
+          test -L "$FAKE_HOME/.local/bin/zz"
+          test -d "$FAKE_HOME/.local/share/zilliz/_internal"
+
+          OUT=$(HOME="$FAKE_HOME" PATH="$FAKE_HOME/.local/bin:/usr/bin:/bin" "$FAKE_HOME/.local/bin/zilliz" --version)
+          test "$OUT" = "zilliz ${VERSION}"
+          HOME="$FAKE_HOME" PATH="$FAKE_HOME/.local/bin:/usr/bin:/bin" "$FAKE_HOME/.local/bin/zilliz" cluster --help >/dev/null
+          HOME="$FAKE_HOME" PATH="$FAKE_HOME/.local/bin:/usr/bin:/bin" "$FAKE_HOME/.local/bin/zilliz" uninstall --yes
+          test ! -e "$FAKE_HOME/.local/bin/zilliz"
+          test ! -d "$FAKE_HOME/.local/share/zilliz"
+
+  preflight:
+    name: Release Preflight Check
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run release script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Verify branch, PyPI release, release tag availability, and changelog
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          SMOKE_ONLY: ${{ inputs.smoke_only }}
+        run: |
+          VERSION=$(printf '%s' "${INPUT_VERSION}" | sed 's/^v//; s/^zilliz-v//')
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$'; then
+            echo "Error: Invalid semantic version '${INPUT_VERSION}'." >&2
+            exit 1
+          fi
+
+          if [ "${SMOKE_ONLY}" != "true" ]; then
+            if [ "${GITHUB_REF}" != "refs/heads/master" ]; then
+              echo "Error: Official releases may only be triggered from refs/heads/master (got ${GITHUB_REF})." >&2
+              exit 1
+            fi
+
+            TAG="zilliz-v${VERSION}"
+            set +e
+            git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null
+            TAG_RC=$?
+            set -e
+            if [ "${TAG_RC}" -eq 0 ]; then
+              echo "Error: Release tag '${TAG}' already exists on ${GITHUB_REPOSITORY}." >&2
+              exit 1
+            elif [ "${TAG_RC}" -ne 2 ]; then
+              echo "Error: Unexpected exit code ${TAG_RC} checking tag '${TAG}'; aborting fail-closed." >&2
+              exit 1
+            fi
+          fi
+
+          mkdir -p release-meta
+          python3 scripts/extract_pypi_changelog.py --version "${VERSION}" --out release-meta/CHANGELOG_FRAGMENT.md
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Verified PyPI zilliz-cli==${VERSION} preflight (smoke_only=${SMOKE_ONLY})."
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-changelog
+          path: release-meta/CHANGELOG_FRAGMENT.md
+          if-no-files-found: error
+
+  build-standalone:
+    name: Build Standalone (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch'
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            mode: docker
+            docker_platform: linux/amd64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            mode: docker-qemu
+            docker_platform: linux/arm64
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            mode: macos-x64
+            python_arch: x64
+            pyi_arch: x86_64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            mode: native
+            python_arch: arm64
+            pyi_arch: arm64
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            mode: native
+            python_arch: x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (Linux aarch64)
+        if: matrix.mode == 'docker-qemu'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build Linux archive from PyPI in Bookworm (glibc 2.36) container
+        if: matrix.mode == 'docker' || matrix.mode == 'docker-qemu'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          mkdir -p dist-artifacts
+          HOST_UID=$(id -u)
+          HOST_GID=$(id -g)
+          docker run --rm --platform "${{ matrix.docker_platform }}" \
+            -v "${PWD}:/workspace" \
+            -w /workspace \
+            python:3.12-bookworm \
+            bash -euxo pipefail -c "
+              pip install --no-cache-dir 'zilliz-cli==${VERSION}' 'pyinstaller>=6.10.0' &&
+              python scripts/build_standalone.py --version '${VERSION}' --target '${{ matrix.target }}' --out-dir /workspace/dist-artifacts &&
+              chown -R ${HOST_UID}:${HOST_GID} /workspace/dist-artifacts /workspace/build
+            "
+
+      - name: Verify install.sh end-to-end on Linux x86_64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          (cd dist-artifacts && sha256sum "zilliz-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" > sha256sums.txt)
+          FAKE_HOME=$(mktemp -d)
+          HOME="$FAKE_HOME" \
+          PATH="/usr/bin:/bin" \
+          ZILLIZ_VERSION="v${VERSION}" \
+          ZILLIZ_NO_MODIFY_PATH=1 \
+          ZILLIZ_RELEASE_BASE_URL="file://${PWD}/dist-artifacts" \
+          bash install.sh
+
+          OUT=$(HOME="$FAKE_HOME" PATH="$FAKE_HOME/.local/bin:/usr/bin:/bin" "$FAKE_HOME/.local/bin/zilliz" --version)
+          test "$OUT" = "zilliz ${VERSION}"
+          HOME="$FAKE_HOME" PATH="$FAKE_HOME/.local/bin:/usr/bin:/bin" "$FAKE_HOME/.local/bin/zilliz" uninstall --yes
+          rm -f dist-artifacts/sha256sums.txt
+
+      - name: Set up Python (macOS / Windows)
+        if: matrix.mode == 'native' || matrix.mode == 'macos-x64'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.python_arch }}
+
+      - name: Build macOS x86_64 archive from PyPI under Rosetta 2
+        if: matrix.mode == 'macos-x64'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PYINSTALLER_TARGET_ARCH: ${{ matrix.pyi_arch }}
+        run: |
+          mkdir -p dist-artifacts
+          arch -x86_64 python -m pip install --no-cache-dir "zilliz-cli==${VERSION}" "pyinstaller>=6.10.0"
+          arch -x86_64 python scripts/build_standalone.py \
+            --version "${VERSION}" \
+            --target "${{ matrix.target }}" \
+            --out-dir "${PWD}/dist-artifacts"
+
+      - name: Build native archive from PyPI (macOS arm64 / Windows x86_64)
+        if: matrix.mode == 'native'
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PYINSTALLER_TARGET_ARCH: ${{ matrix.pyi_arch || '' }}
+        run: |
+          mkdir -p dist-artifacts
+          python -m pip install --no-cache-dir "zilliz-cli==${VERSION}" "pyinstaller>=6.10.0"
+          python scripts/build_standalone.py \
+            --version "${VERSION}" \
+            --target "${{ matrix.target }}" \
+            --out-dir "${PWD}/dist-artifacts"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-${{ matrix.target }}
+          path: dist-artifacts/zilliz-*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: github.event_name == 'workflow_dispatch' && inputs.smoke_only != true && github.ref == 'refs/heads/master'
+    needs: [preflight, build-standalone]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    environment:
+      name: release
+      url: https://github.com/zilliztech/zilliz-cli/releases/tag/zilliz-v${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: standalone-*
+          merge-multiple: true
+          path: dist/
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-changelog
+          path: release-meta/
+
+      - name: Verify all 5 archives, generate sha256sums.txt, and copy installers
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          for asset in \
+            "zilliz-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            "zilliz-${VERSION}-aarch64-unknown-linux-gnu.tar.gz" \
+            "zilliz-${VERSION}-x86_64-apple-darwin.tar.gz" \
+            "zilliz-${VERSION}-aarch64-apple-darwin.tar.gz" \
+            "zilliz-${VERSION}-x86_64-pc-windows-msvc.zip"; do
+            if [ ! -f "dist/${asset}" ]; then
+              echo "Error: Missing expected release archive dist/${asset}" >&2
+              exit 1
+            fi
+          done
+
+          (cd dist && sha256sum zilliz-* > sha256sums.txt)
+          cp install.sh dist/install.sh
+          cp install.ps1 dist/install.ps1
+          ls -lh dist/
+
+      - name: Assemble release notes
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          {
+            cat release-meta/CHANGELOG_FRAGMENT.md
+            echo
+            cat <<EOF
+          ### Installation
+
+          **macOS / Linux (Standalone, Zero Python Required):**
+          \`\`\`bash
+          curl -fsSL https://github.com/zilliztech/zilliz-cli/releases/latest/download/install.sh | bash
+          \`\`\`
+
+          **Windows PowerShell (Standalone, Zero Python Required):**
+          \`\`\`powershell
+          irm https://github.com/zilliztech/zilliz-cli/releases/latest/download/install.ps1 | iex
+          \`\`\`
+
+          **Python Package (\`uv\` / \`pipx\` / \`pip\`, Python 3.10+):**
+          \`\`\`bash
+          uv tool install zilliz-cli
+          # or: pip install zilliz-cli
+          \`\`\`
+
+          ### Platform Archives
+
+          | Platform | Architecture | Asset |
+          |----------|-------------|-------|
+          | Linux    | x86_64      | \`zilliz-${VERSION}-x86_64-unknown-linux-gnu.tar.gz\` |
+          | Linux    | aarch64     | \`zilliz-${VERSION}-aarch64-unknown-linux-gnu.tar.gz\` |
+          | macOS    | x86_64      | \`zilliz-${VERSION}-x86_64-apple-darwin.tar.gz\` |
+          | macOS    | aarch64     | \`zilliz-${VERSION}-aarch64-apple-darwin.tar.gz\` |
+          | Windows  | x86_64      | \`zilliz-${VERSION}-x86_64-pc-windows-msvc.zip\` |
+          EOF
+          } > release-meta/RELEASE_BODY.md
+
+      - name: Create GitHub Release with built-in GITHUB_TOKEN
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          TAG="zilliz-v${VERSION}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Error: Release ${TAG} already exists." >&2
+            exit 1
+          fi
+          gh release create "${TAG}" \
+            --target "${GITHUB_SHA}" \
+            --title "Zilliz CLI v${VERSION}" \
+            --notes-file release-meta/RELEASE_BODY.md \
+            dist/*
